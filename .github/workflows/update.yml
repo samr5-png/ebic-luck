@@ -35,6 +35,8 @@ jobs:
 
       - name: Install dependencies
         run: pip install requests numpy pandas
+      - name: Install dependencies
+        run: pip install requests numpy pandas scipy
 
       - name: Generate updated index.html
         env:
