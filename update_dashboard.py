@@ -213,12 +213,9 @@ def build_master_site():
             final_proj_wins = sim_w.mean(axis=0)
             final_playoff_pct = playoff_pcts
             final_last_pct = last_pcts
-            # Store team true-strength PPG (blended_means) for Remaining SOS calculation
             team_strength_ppg = {tid: float(blended_means[id_to_idx[tid]]) for tid in team_ids}
 
     # --- CALCULATE STRENGTH OF SCHEDULE (SOS) & REMAINING SOS ---
-    # Past SOS: average actual PPG scored against each team in completed weeks (1 .. current_week - 1)
-    # Remaining SOS: average opponent true-strength PPG for remaining weeks (current_week .. 14)
     past_opp_pts = {tid: [] for tid in team_ids}
     rem_opp_ppg = {tid: [] for tid in team_ids}
 
@@ -229,22 +226,14 @@ def build_master_site():
             past_opp_pts[h_id].append(row["away_live"])
             past_opp_pts[a_id].append(row["home_live"])
         else:
-            # For current live week, use opponent's live projection; for future weeks, use opponent's blended PPG
             h_opp_val = row["away_proj"] if (wk == current_week and row["away_proj"] > 0) else team_strength_ppg[a_id]
             a_opp_val = row["home_proj"] if (wk == current_week and row["home_proj"] > 0) else team_strength_ppg[h_id]
             rem_opp_ppg[h_id].append(h_opp_val)
             rem_opp_ppg[a_id].append(a_opp_val)
 
-    sos_ppg = {
-        tid: (float(np.mean(past_opp_pts[tid])) if past_opp_pts[tid] else 0.0)
-        for tid in team_ids
-    }
-    rem_sos_ppg = {
-        tid: (float(np.mean(rem_opp_ppg[tid])) if rem_opp_ppg[tid] else 0.0)
-        for tid in team_ids
-    }
+    sos_ppg = {tid: (float(np.mean(past_opp_pts[tid])) if past_opp_pts[tid] else 0.0) for tid in team_ids}
+    rem_sos_ppg = {tid: (float(np.mean(rem_opp_ppg[tid])) if rem_opp_ppg[tid] else 0.0) for tid in team_ids}
 
-    # Rank 1 = Hardest schedule (highest opponent PPG), Rank N = Easiest schedule
     sos_sorted = sorted(team_ids, key=lambda t: sos_ppg[t], reverse=True)
     rem_sos_sorted = sorted(team_ids, key=lambda t: rem_sos_ppg[t], reverse=True)
     sos_rank = {tid: rank + 1 for rank, tid in enumerate(sos_sorted)}
@@ -300,6 +289,98 @@ def build_master_site():
     summary["playoff_pct"] = summary["team_id"].map(lambda tid: final_playoff_pct[id_to_idx[tid]])
     summary["last_place_pct"] = summary["team_id"].map(lambda tid: final_last_pct[id_to_idx[tid]])
     summary = summary.sort_values(["playoff_pct", "wins", "pf"], ascending=[False, False, False]).reset_index(drop=True)
+
+    # Standard standings rank (Wins -> PF) for comparison against Sleeper Median standings
+    std_standings = summary.sort_values(["wins", "pf"], ascending=[False, False]).reset_index(drop=True)
+    std_rank_map = {r["team_id"]: idx + 1 for idx, r in std_standings.iterrows()}
+
+    # --- 2B. SLEEPER EXTRA GAME AGAINST LEAGUE MEDIAN CALCULATIONS ---
+    weekly_medians = {}
+    weekly_df["median_win"] = 0.0
+
+    for wk, grp in weekly_df.groupby("week"):
+        med_score = float(grp["pf"].median())
+        weekly_medians[int(wk)] = round(med_score, 2)
+        for r_idx, r in grp.iterrows():
+            if r["pf"] > med_score:
+                weekly_df.at[r_idx, "median_win"] = 1.0
+            elif r["pf"] == med_score:
+                weekly_df.at[r_idx, "median_win"] = 0.5
+            else:
+                weekly_df.at[r_idx, "median_win"] = 0.0
+
+    weekly_df["sleeper_wk_wins"] = weekly_df["actual_win"] + weekly_df["median_win"]
+    weekly_df["sleeper_wk_losses"] = 2.0 - weekly_df["sleeper_wk_wins"]
+
+    # Track weekly Sleeper outcomes ("2-0", "1-1", "0-2") per team
+    sleeper_wk_grid = {tid: {} for tid in team_ids}
+    for _, r in weekly_df.iterrows():
+        tid = r["team_id"]
+        wk = int(r["week"])
+        sw = r["sleeper_wk_wins"]
+        sl = r["sleeper_wk_losses"]
+        label = f"{int(sw)}-{int(sl)}" if sw % 1 == 0 else f"{sw:.1f}-{sl:.1f}"
+        sleeper_wk_grid[tid][wk] = (label, sw, r["pf"])
+
+    # Aggregate Sleeper standings
+    sleeper_agg = weekly_df.groupby(["team_id", "team"]).agg(
+        h2h_w=("actual_win", "sum"),
+        med_w=("median_win", "sum"),
+        slp_w=("sleeper_wk_wins", "sum"),
+        slp_l=("sleeper_wk_losses", "sum"),
+        pf=("pf", "sum"),
+        pa=("pa", "sum"),
+        w_2_0=("sleeper_wk_wins", lambda s: int((s == 2.0).sum())),
+        w_1_1=("sleeper_wk_wins", lambda s: int((s == 1.0).sum())),
+        w_0_2=("sleeper_wk_wins", lambda s: int((s == 0.0).sum()))
+    ).reset_index()
+
+    # Sleeper Monte Carlo Simulation (H2H + League Median each week)
+    slp_base_w = np.array([float(sleeper_agg.loc[sleeper_agg["team_id"] == tid, "slp_w"].iloc[0]) for tid in team_ids])
+    slp_base_pf = np.array([float(sleeper_agg.loc[sleeper_agg["team_id"] == tid, "pf"].iloc[0]) for tid in team_ids])
+
+    # Remove live current_week from base so current_week is simulated using live projections
+    curr_wk_slp = weekly_df[weekly_df["week"] == current_week]
+    for _, r in curr_wk_slp.iterrows():
+        i = id_to_idx[r["team_id"]]
+        slp_base_w[i] -= r["sleeper_wk_wins"]
+        slp_base_pf[i] -= r["pf"]
+
+    slp_sim_w = np.tile(slp_base_w, (N_SIMULATIONS, 1))
+    slp_sim_pf = np.tile(slp_base_pf, (N_SIMULATIONS, 1))
+
+    for wk in range(current_week, REGULAR_SEASON_WEEKS + 1):
+        wk_scores = np.zeros((N_SIMULATIONS, num_teams))
+        for _, r in sched_df[sched_df["week"] == wk].iterrows():
+            h, a = id_to_idx[r["home_id"]], id_to_idx[r["away_id"]]
+            if wk == current_week:
+                h_rem = max(0.0, (curr_projs[h] - curr_lives[h]) / max(curr_projs[h], 1.0))
+                a_rem = max(0.0, (curr_projs[a] - curr_lives[a]) / max(curr_projs[a], 1.0))
+                hs = np.maximum(rng.normal(curr_projs[h], stds[h] * np.sqrt(h_rem), N_SIMULATIONS), curr_lives[h])
+                as_ = np.maximum(rng.normal(curr_projs[a], stds[a] * np.sqrt(a_rem), N_SIMULATIONS), curr_lives[a])
+            else:
+                hs = rng.normal(blended_means[h], stds[h], N_SIMULATIONS)
+                as_ = rng.normal(blended_means[a], stds[a], N_SIMULATIONS)
+
+            wk_scores[:, h] = hs
+            wk_scores[:, a] = as_
+            slp_sim_w[:, h] += (hs > as_).astype(float)
+            slp_sim_w[:, a] += (as_ > hs).astype(float)
+
+        slp_sim_pf += wk_scores
+        sim_medians = np.median(wk_scores, axis=1, keepdims=True)
+        slp_sim_w += (wk_scores > sim_medians).astype(float) + 0.5 * (wk_scores == sim_medians).astype(float)
+
+    slp_order = np.lexsort((-slp_sim_pf, -slp_sim_w))
+    slp_ranks = np.argsort(slp_order, axis=1)
+    slp_proj_wins = slp_sim_w.mean(axis=0)
+    slp_playoff_pct = (slp_ranks < PLAYOFF_SPOTS).mean(axis=0) * 100
+    slp_last_pct = (slp_ranks == (num_teams - 1)).mean(axis=0) * 100
+
+    sleeper_agg["slp_proj_w"] = sleeper_agg["team_id"].map(lambda tid: slp_proj_wins[id_to_idx[tid]])
+    sleeper_agg["slp_playoff_pct"] = sleeper_agg["team_id"].map(lambda tid: slp_playoff_pct[id_to_idx[tid]])
+    sleeper_agg["slp_last_pct"] = sleeper_agg["team_id"].map(lambda tid: slp_last_pct[id_to_idx[tid]])
+    sleeper_agg = sleeper_agg.sort_values(["slp_w", "pf"], ascending=[False, False]).reset_index(drop=True)
 
     palette = ["#2563eb", "#dc2626", "#16a34a", "#d97706", "#7c3aed", "#0891b2", "#db2777", "#475569"]
     team_colors = {tid: palette[i % len(palette)] for i, tid in enumerate(team_ids)}
@@ -585,7 +666,7 @@ def build_master_site():
         for tid in sorted_tx_teams
     )
 
-    # --- 4. RENDER COMBINED HTML WITH THREE TOP TABS ---
+    # --- 4. RENDER COMBINED HTML WITH FOUR TOP TABS ---
     def fmt_rec(w, l):
         return f"{int(w)}-{int(l)}" if w % 1 == 0 else f"{w:.1f}-{l:.1f}"
 
@@ -596,7 +677,6 @@ def build_master_site():
         return f'<span style="background:{bg};color:{color};padding:3px 8px;border-radius:6px;font-weight:600;">{sign}{val:.2f}</span>'
 
     def sos_badge(ppg, rank, total_teams):
-        # Top 2 hardest = red pill, bottom 2 easiest = green pill, middle = neutral
         if rank <= 2:
             bg, color = "#fee2e2", "#b91c1c"
         elif rank >= total_teams - 1:
@@ -625,6 +705,66 @@ def build_master_site():
             <td style="font-weight:600;">{r['proj_wins']:.2f}</td>
             <td style="font-weight:700;color:#1d4ed8;">{r['playoff_pct']:.1f}%</td>
             <td style="font-weight:700;color:{'#b91c1c' if r['last_place_pct'] >= 15 else '#475569'};">{r['last_place_pct']:.1f}%</td>
+        </tr>
+        """
+
+    # Build Sleeper League Median Table Rows & Weekly Matrix
+    sleeper_rows_html = ""
+    for idx, r in sleeper_agg.iterrows():
+        slp_rank = idx + 1
+        old_rank = std_rank_map[r["team_id"]]
+        shift = old_rank - slp_rank
+        if shift > 0:
+            shift_badge = f'<span style="background:#dcfce7;color:#15803d;padding:2px 7px;border-radius:6px;font-weight:700;">&uarr; +{shift}</span>'
+        elif shift < 0:
+            shift_badge = f'<span style="background:#fee2e2;color:#b91c1c;padding:2px 7px;border-radius:6px;font-weight:700;">&darr; {shift}</span>'
+        else:
+            shift_badge = '<span style="color:#94a3b8;font-weight:600;">&mdash;</span>'
+
+        games_played = int((r["slp_w"] + r["slp_l"]) / 2)
+        h2h_rec = fmt_rec(r["h2h_w"], games_played - r["h2h_w"])
+        med_rec = fmt_rec(r["med_w"], games_played - r["med_w"])
+        slp_rec = fmt_rec(r["slp_w"], r["slp_l"])
+        cutline_style = ' style="border-bottom: 2.5px dashed #2563eb;"' if slp_rank == PLAYOFF_SPOTS else ""
+
+        sleeper_rows_html += f"""
+        <tr{cutline_style}>
+            <td style="font-weight:700;">{slp_rank}</td>
+            <td style="font-weight:700;color:#0f172a;text-align:left;">{r['team']}</td>
+            <td style="font-weight:800;color:#0f172a;font-size:14px;">{slp_rec}</td>
+            <td>{h2h_rec} <span style="color:#94a3b8;font-size:11px;">(#{old_rank})</span></td>
+            <td>{shift_badge}</td>
+            <td style="font-weight:600;color:#2563eb;">{med_rec}</td>
+            <td><span style="color:#15803d;font-weight:700;">{r['w_2_0']}</span> / <span style="color:#475569;font-weight:600;">{r['w_1_1']}</span> / <span style="color:#b91c1c;font-weight:700;">{r['w_0_2']}</span></td>
+            <td>{r['pf']:.2f}</td>
+            <td style="font-weight:600;">{r['slp_proj_w']:.2f}</td>
+            <td style="font-weight:700;color:#1d4ed8;">{r['slp_playoff_pct']:.1f}%</td>
+            <td style="font-weight:700;color:{'#b91c1c' if r['slp_last_pct'] >= 15 else '#475569'};">{r['slp_last_pct']:.1f}%</td>
+        </tr>
+        """
+
+    played_weeks = sorted(weekly_medians.keys())
+    matrix_headers = "".join(
+        f'<th>Wk {w}<br><span style="font-weight:400;font-size:9px;color:#94a3b8;">Med {weekly_medians[w]:.1f}</span></th>'
+        for w in played_weeks
+    )
+    matrix_rows_html = ""
+    for _, r in sleeper_agg.iterrows():
+        tid = r["team_id"]
+        cells = ""
+        for w in played_weeks:
+            lbl, sw, pts = sleeper_wk_grid[tid].get(w, ("-", 0.0, 0.0))
+            if sw == 2.0:
+                c_bg, c_col = "#dcfce7", "#15803d"
+            elif sw == 0.0:
+                c_bg, c_col = "#fee2e2", "#b91c1c"
+            else:
+                c_bg, c_col = "#f1f5f9", "#334155"
+            cells += f'<td><span style="display:inline-block;background:{c_bg};color:{c_col};padding:3px 7px;border-radius:6px;font-weight:700;font-size:12px;">{lbl}</span><div style="font-size:10px;color:#64748b;margin-top:2px;">{pts:.1f}</div></td>'
+        matrix_rows_html += f"""
+        <tr>
+            <td style="font-weight:700;color:#0f172a;text-align:left;white-space:nowrap;">{r['team']}</td>
+            {cells}
         </tr>
         """
 
@@ -730,7 +870,7 @@ def build_master_site():
     h1 {{ font-size: 20px; }}
     h2 {{ font-size: 17px; }}
     .sub {{ color: #64748b; font-size: 12px; margin-bottom: 16px; }}
-    table {{ width: 100%; border-collapse: collapse; font-size: 13px; text-align: center; min-width: 980px; }}
+    table {{ width: 100%; border-collapse: collapse; font-size: 13px; text-align: center; min-width: 920px; }}
     th {{ background: #0f172a; color: #fff; padding: 10px 7px; font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; }}
     th:nth-child(2) {{ text-align: left; }}
     td {{ padding: 10px 7px; border-bottom: 1px solid #e2e8f0; }}
@@ -751,6 +891,7 @@ def build_master_site():
       <div class="brand">EBIC 2026-7 &bull; League Analytics</div>
       <div class="nav-tabs">
         <button class="main-tab active" onclick="switchPage('luckPage', this)">Luck &amp; Playoff Odds</button>
+        <button class="main-tab" onclick="switchPage('sleeperPage', this)">Sleeper League Median</button>
         <button class="main-tab" onclick="switchPage('txPage', this)">Trades &amp; Waiver Wire</button>
         <button class="main-tab" onclick="switchPage('webPage', this)">Trade Web &amp; Hot Potatoes</button>
       </div>
@@ -795,7 +936,51 @@ def build_master_site():
       </div>
     </div>
 
-    <!-- TAB 2: TRADES & WAIVER WIRE -->
+    <!-- TAB 2: SLEEPER EXTRA GAME AGAINST LEAGUE MEDIAN -->
+    <div id="sleeperPage" style="display:none;">
+      <div class="card">
+        <h1>Sleeper Rules Standings — Extra Game vs. League Median (Through Week {current_week})</h1>
+        <div class="sub">Every week each team plays 2 games: their regular Head-to-Head matchup + a second game against the league's weekly median score (Top {num_teams // 2} scorers win, Bottom {num_teams // 2} lose)</div>
+        <table>
+          <thead>
+            <tr>
+              <th>Rank</th>
+              <th>Team</th>
+              <th>Sleeper Rec</th>
+              <th>H2H Rec (ESPN Rank)</th>
+              <th>Rank Shift</th>
+              <th>vs. Median</th>
+              <th>2-0 / 1-1 / 0-2</th>
+              <th>Total PF</th>
+              <th>Proj Sleeper Wins</th>
+              <th>Sleeper Playoff %</th>
+              <th>Sleeper Last %</th>
+            </tr>
+          </thead>
+          <tbody>{sleeper_rows_html}</tbody>
+        </table>
+        <div class="footer">
+          <span><strong>Blue dashed line:</strong> Top {PLAYOFF_SPOTS} playoff cutline under Sleeper's 2-games-per-week format</span>
+          <span><strong>2-0 / 1-1 / 0-2:</strong> Sweep weeks (won H2H + beat median), Split weeks, and Swept weeks</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Week-by-Week Sleeper Results &amp; Weekly League Median</h2>
+        <div class="sub">Each cell shows the team's weekly 2-game result (2-0, 1-1, or 0-2) above their fantasy score for that week</div>
+        <table style="min-width: 850px;">
+          <thead>
+            <tr>
+              <th style="text-align:left;">Team</th>
+              {matrix_headers}
+            </tr>
+          </thead>
+          <tbody>{matrix_rows_html}</tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- TAB 3: TRADES & WAIVER WIRE -->
     <div id="txPage" style="display:none;">
       <div class="card">
         <h1>Combined Trade &amp; Waiver Wire Value ({len(graded_trades)} Trades, {len(evaluated_pickups)} Pickups)</h1>
@@ -822,7 +1007,7 @@ def build_master_site():
       </div>
     </div>
 
-    <!-- TAB 3: TRADE WEB & MOST TRADED PLAYERS -->
+    <!-- TAB 4: TRADE WEB & MOST TRADED PLAYERS -->
     <div id="webPage" style="display:none;">
       <div class="card">
         <h1>Manager Trade Partner Web ({len(graded_trades)} Trades)</h1>
@@ -850,9 +1035,9 @@ def build_master_site():
   <script>
     let webInitialized = false;
     function switchPage(pageId, btn) {{
-      document.getElementById('luckPage').style.display = (pageId === 'luckPage') ? 'block' : 'none';
-      document.getElementById('txPage').style.display = (pageId === 'txPage') ? 'block' : 'none';
-      document.getElementById('webPage').style.display = (pageId === 'webPage') ? 'block' : 'none';
+      ['luckPage', 'sleeperPage', 'txPage', 'webPage'].forEach(id => {{
+        document.getElementById(id).style.display = (id === pageId) ? 'block' : 'none';
+      }});
       document.querySelectorAll('.main-tab').forEach(b => b.classList.remove('active'));
       btn.classList.add('active');
 
