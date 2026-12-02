@@ -87,13 +87,11 @@ def solve_optimal_lineup(roster_players, active_slots):
 
     n_p = len(roster_players)
     n_s = len(active_slots)
-    # Use a large negative penalty for ineligible slot pairings so solver only picks valid lineups
     INVALID = -1e9
     weight_matrix = np.full((n_p, n_s), INVALID, dtype=float)
 
     for i, p in enumerate(roster_players):
         elig = set(p["eligible_slots"])
-        # Shift points slightly (+1000) so even 0-pt or negative D/ST starters beat leaving a slot empty
         score_val = p["pts"] + 1000.0
         for j, slot_id in enumerate(active_slots):
             if slot_id in elig:
@@ -438,13 +436,12 @@ def build_master_site():
     started_set = set()
     player_names = {}
 
-    # Track Gameday Manager stats per team across Weeks 1..current_week
     mgr_actual_pts = {tid: 0.0 for tid in team_ids}
     mgr_opt_pts = {tid: 0.0 for tid in team_ids}
     mgr_opt_wins = {tid: 0.0 for tid in team_ids}
     mgr_actual_wins = {tid: 0.0 for tid in team_ids}
     mgr_optimal_weeks = {tid: 0 for tid in team_ids}
-    mgr_blunders = []  # Individual weekly start/sit mistakes
+    mgr_blunders = []
 
     for wk in range(1, current_week + 1):
         box_resp = requests.get(f"{BASE_URL}?scoringPeriodId={wk}&view=mBoxscore", cookies=active_cookies)
@@ -452,7 +449,7 @@ def build_master_site():
             continue
         box_data = box_resp.json()
 
-        wk_team_rosters = {}  # tid -> list of player dicts for week wk
+        wk_team_rosters = {}
 
         for m in box_data.get("schedule", []):
             if m.get("matchupPeriodId") != wk:
@@ -495,7 +492,6 @@ def build_master_site():
                             "eligible_slots": p.get("eligibleSlots", [])
                         })
 
-        # Solve optimal lineup for every team in week wk and compare against actual matchup result
         wk_actual_score = {}
         wk_opt_score = {}
         for tid, plist in wk_team_rosters.items():
@@ -512,23 +508,25 @@ def build_master_site():
             if left_on_bench <= 0.05:
                 mgr_optimal_weeks[tid] += 1
 
-            # Identify the top benched player who belonged in the optimal lineup and the worst starter swapped out
             missed_bench = sorted([x for x in plist if not x["started"] and x["pid"] in opt_pids], key=lambda x: -x["pts"])
             bad_starters = sorted([x for x in plist if x["started"] and x["pid"] not in opt_pids], key=lambda x: x["pts"])
             if left_on_bench >= 3.0 and missed_bench and bad_starters:
+                top_bench = missed_bench[0]
+                bench_elig = set(top_bench["eligible_slots"]) - {20, 21}
+                matching_starters = [s for s in bad_starters if (set(s["eligible_slots"]) - {20, 21}) & bench_elig]
+                paired_starter = matching_starters[0] if matching_starters else bad_starters[0]
                 mgr_blunders.append({
                     "week": wk,
                     "team_id": tid,
                     "team_name": teams.get(tid, "Team"),
-                    "benched_name": missed_bench[0]["name"],
-                    "benched_pts": missed_bench[0]["pts"],
-                    "started_name": bad_starters[0]["name"],
-                    "started_pts": bad_starters[0]["pts"],
+                    "benched_name": top_bench["name"],
+                    "benched_pts": top_bench["pts"],
+                    "started_name": paired_starter["name"],
+                    "started_pts": paired_starter["pts"],
                     "net_loss": left_on_bench,
                     "cost_win": False
                 })
 
-        # Check H2H wins: Actual vs Optimal Lineup (against opponent's actual score)
         for m in box_data.get("schedule", []):
             if m.get("matchupPeriodId") != wk or "away" not in m:
                 continue
@@ -555,7 +553,6 @@ def build_master_site():
                     if b["week"] == wk and b["team_id"] == a_id:
                         b["cost_win"] = True
 
-    # Build Gameday Manager Leaderboard Summary
     mgr_rows = []
     for tid in team_ids:
         act = mgr_actual_pts[tid]
