@@ -6,6 +6,7 @@ from pathlib import Path
 import requests
 import numpy as np
 import pandas as pd
+from scipy.optimize import linear_sum_assignment
 
 LEAGUE_ID = "809190147"
 SEASON = 2026
@@ -74,18 +75,61 @@ def get_starting_lineup_projections(data, current_week):
     return roster_projs
 
 
+def solve_optimal_lineup(roster_players, active_slots):
+    """
+    Exact maximum-weight bipartite matching between a team's non-IR players and active starting slots.
+    roster_players: list of dicts {pid, name, pts, started, eligible_slots}
+    active_slots: list of slot_ids (e.g., [0, 2, 2, 4, 4, 6, 23, 16, 17])
+    Returns (optimal_pts, optimal_pids_set)
+    """
+    if not roster_players or not active_slots:
+        return 0.0, set()
+
+    n_p = len(roster_players)
+    n_s = len(active_slots)
+    # Use a large negative penalty for ineligible slot pairings so solver only picks valid lineups
+    INVALID = -1e9
+    weight_matrix = np.full((n_p, n_s), INVALID, dtype=float)
+
+    for i, p in enumerate(roster_players):
+        elig = set(p["eligible_slots"])
+        # Shift points slightly (+1000) so even 0-pt or negative D/ST starters beat leaving a slot empty
+        score_val = p["pts"] + 1000.0
+        for j, slot_id in enumerate(active_slots):
+            if slot_id in elig:
+                weight_matrix[i, j] = score_val
+
+    row_ind, col_ind = linear_sum_assignment(-weight_matrix)
+    opt_pts = 0.0
+    opt_pids = set()
+    for r, c in zip(row_ind, col_ind):
+        if weight_matrix[r, c] > INVALID / 2:
+            opt_pts += roster_players[r]["pts"]
+            opt_pids.add(roster_players[r]["pid"])
+
+    return round(opt_pts, 2), opt_pids
+
+
 def build_master_site():
     active_cookies = {k: v for k, v in COOKIES.items() if v}
 
-    # --- 1. FETCH CURRENT WEEK & LIVE ROSTERS/BOXSCORES ---
+    # --- 1. FETCH CURRENT WEEK, SETTINGS & LIVE ROSTERS/BOXSCORES ---
     meta_resp = requests.get(BASE_URL, cookies=active_cookies)
     meta_resp.raise_for_status()
     current_week = meta_resp.json()["scoringPeriodId"]
 
-    full_url = f"{BASE_URL}?scoringPeriodId={current_week}&view=mTeam&view=mMatchup&view=mMatchupScore&view=mRoster&view=mBoxscore"
+    full_url = f"{BASE_URL}?scoringPeriodId={current_week}&view=mTeam&view=mMatchup&view=mMatchupScore&view=mRoster&view=mBoxscore&view=mSettings"
     resp = requests.get(full_url, cookies=active_cookies)
     resp.raise_for_status()
     data = resp.json()
+
+    # Extract exact active starting slots from league settings (exclude 20=Bench, 21=IR)
+    slot_counts = data.get("settings", {}).get("rosterSettings", {}).get("lineupSlotCounts", {})
+    active_slots = []
+    for slot_str, count in slot_counts.items():
+        s_id = int(slot_str)
+        if s_id not in (20, 21) and int(count) > 0:
+            active_slots.extend([s_id] * int(count))
 
     num_teams = len(data["teams"])
     teams = {
@@ -290,7 +334,6 @@ def build_master_site():
     summary["last_place_pct"] = summary["team_id"].map(lambda tid: final_last_pct[id_to_idx[tid]])
     summary = summary.sort_values(["playoff_pct", "wins", "pf"], ascending=[False, False, False]).reset_index(drop=True)
 
-    # Standard standings rank (Wins -> PF) for comparison against Sleeper Median standings
     std_standings = summary.sort_values(["wins", "pf"], ascending=[False, False]).reset_index(drop=True)
     std_rank_map = {r["team_id"]: idx + 1 for idx, r in std_standings.iterrows()}
 
@@ -312,7 +355,6 @@ def build_master_site():
     weekly_df["sleeper_wk_wins"] = weekly_df["actual_win"] + weekly_df["median_win"]
     weekly_df["sleeper_wk_losses"] = 2.0 - weekly_df["sleeper_wk_wins"]
 
-    # Track weekly Sleeper outcomes ("2-0", "1-1", "0-2") per team
     sleeper_wk_grid = {tid: {} for tid in team_ids}
     for _, r in weekly_df.iterrows():
         tid = r["team_id"]
@@ -322,7 +364,6 @@ def build_master_site():
         label = f"{int(sw)}-{int(sl)}" if sw % 1 == 0 else f"{sw:.1f}-{sl:.1f}"
         sleeper_wk_grid[tid][wk] = (label, sw, r["pf"])
 
-    # Aggregate Sleeper standings
     sleeper_agg = weekly_df.groupby(["team_id", "team"]).agg(
         h2h_w=("actual_win", "sum"),
         med_w=("median_win", "sum"),
@@ -335,11 +376,9 @@ def build_master_site():
         w_0_2=("sleeper_wk_wins", lambda s: int((s == 0.0).sum()))
     ).reset_index()
 
-    # Sleeper Monte Carlo Simulation (H2H + League Median each week)
     slp_base_w = np.array([float(sleeper_agg.loc[sleeper_agg["team_id"] == tid, "slp_w"].iloc[0]) for tid in team_ids])
     slp_base_pf = np.array([float(sleeper_agg.loc[sleeper_agg["team_id"] == tid, "pf"].iloc[0]) for tid in team_ids])
 
-    # Remove live current_week from base so current_week is simulated using live projections
     curr_wk_slp = weekly_df[weekly_df["week"] == current_week]
     for _, r in curr_wk_slp.iterrows():
         i = id_to_idx[r["team_id"]]
@@ -394,16 +433,27 @@ def build_master_site():
         for _, r in summary.sort_values("last_place_pct", ascending=False).iterrows()
     ]
 
-    # --- 3. FETCH HISTORICAL BOXSCORES & TRANSACTIONS FOR TABS 2 & 3 ---
+    # --- 3. FETCH HISTORICAL BOXSCORES FOR GAMEDAY MANAGER + TRANSACTIONS ---
     weekly_pts = {}
     started_set = set()
     player_names = {}
+
+    # Track Gameday Manager stats per team across Weeks 1..current_week
+    mgr_actual_pts = {tid: 0.0 for tid in team_ids}
+    mgr_opt_pts = {tid: 0.0 for tid in team_ids}
+    mgr_opt_wins = {tid: 0.0 for tid in team_ids}
+    mgr_actual_wins = {tid: 0.0 for tid in team_ids}
+    mgr_optimal_weeks = {tid: 0 for tid in team_ids}
+    mgr_blunders = []  # Individual weekly start/sit mistakes
 
     for wk in range(1, current_week + 1):
         box_resp = requests.get(f"{BASE_URL}?scoringPeriodId={wk}&view=mBoxscore", cookies=active_cookies)
         if box_resp.status_code != 200:
             continue
         box_data = box_resp.json()
+
+        wk_team_rosters = {}  # tid -> list of player dicts for week wk
+
         for m in box_data.get("schedule", []):
             if m.get("matchupPeriodId") != wk:
                 continue
@@ -411,25 +461,158 @@ def build_master_site():
                 if side not in m:
                     continue
                 tid = m[side]["teamId"]
+                wk_team_rosters.setdefault(tid, [])
                 for entry in m[side].get("rosterForCurrentScoringPeriod", {}).get("entries", []):
-                    is_starter = entry.get("lineupSlotId") not in (20, 21)
+                    slot_id = entry.get("lineupSlotId")
+                    is_starter = slot_id not in (20, 21)
+                    is_ir = (slot_id == 21)
+
                     ppe = entry.get("playerPoolEntry", {})
                     p = ppe.get("player", {})
                     pid = p.get("id") or entry.get("playerId")
                     if not pid:
                         continue
-                    if p.get("fullName"):
-                        player_names[pid] = p["fullName"]
+                    pname = p.get("fullName") or player_names.get(pid, f"Player #{pid}")
+                    player_names[pid] = pname
                     if is_starter:
                         started_set.add((tid, wk, pid))
+
                     pts_val = ppe.get("appliedStatTotal")
                     if pts_val is None:
                         for st in p.get("stats", []):
                             if st.get("scoringPeriodId") == wk and st.get("statSourceId") == 0:
                                 pts_val = st.get("appliedTotal", 0.0)
                                 break
-                    weekly_pts.setdefault(pid, {})[wk] = float(pts_val or 0.0)
+                    f_pts = float(pts_val or 0.0)
+                    weekly_pts.setdefault(pid, {})[wk] = f_pts
 
+                    if not is_ir:
+                        wk_team_rosters[tid].append({
+                            "pid": pid,
+                            "name": pname,
+                            "pts": f_pts,
+                            "started": is_starter,
+                            "eligible_slots": p.get("eligibleSlots", [])
+                        })
+
+        # Solve optimal lineup for every team in week wk and compare against actual matchup result
+        wk_actual_score = {}
+        wk_opt_score = {}
+        for tid, plist in wk_team_rosters.items():
+            act_p = round(sum(x["pts"] for x in plist if x["started"]), 2)
+            opt_p, opt_pids = solve_optimal_lineup(plist, active_slots)
+            opt_p = max(act_p, opt_p)
+
+            wk_actual_score[tid] = act_p
+            wk_opt_score[tid] = opt_p
+            mgr_actual_pts[tid] += act_p
+            mgr_opt_pts[tid] += opt_p
+
+            left_on_bench = round(opt_p - act_p, 2)
+            if left_on_bench <= 0.05:
+                mgr_optimal_weeks[tid] += 1
+
+            # Identify the top benched player who belonged in the optimal lineup and the worst starter swapped out
+            missed_bench = sorted([x for x in plist if not x["started"] and x["pid"] in opt_pids], key=lambda x: -x["pts"])
+            bad_starters = sorted([x for x in plist if x["started"] and x["pid"] not in opt_pids], key=lambda x: x["pts"])
+            if left_on_bench >= 3.0 and missed_bench and bad_starters:
+                mgr_blunders.append({
+                    "week": wk,
+                    "team_id": tid,
+                    "team_name": teams.get(tid, "Team"),
+                    "benched_name": missed_bench[0]["name"],
+                    "benched_pts": missed_bench[0]["pts"],
+                    "started_name": bad_starters[0]["name"],
+                    "started_pts": bad_starters[0]["pts"],
+                    "net_loss": left_on_bench,
+                    "cost_win": False
+                })
+
+        # Check H2H wins: Actual vs Optimal Lineup (against opponent's actual score)
+        for m in box_data.get("schedule", []):
+            if m.get("matchupPeriodId") != wk or "away" not in m:
+                continue
+            h_id, a_id = m["home"]["teamId"], m["away"]["teamId"]
+            if h_id not in wk_actual_score or a_id not in wk_actual_score:
+                continue
+            ha, aa = wk_actual_score[h_id], wk_actual_score[a_id]
+            ho, ao = wk_opt_score[h_id], wk_opt_score[a_id]
+
+            mgr_actual_wins[h_id] += 1.0 if ha > aa else (0.5 if ha == aa else 0.0)
+            mgr_actual_wins[a_id] += 1.0 if aa > ha else (0.5 if aa == ha else 0.0)
+
+            h_opt_win = 1.0 if ho > aa else (0.5 if ho == aa else 0.0)
+            a_opt_win = 1.0 if ao > ha else (0.5 if ao == ha else 0.0)
+            mgr_opt_wins[h_id] += h_opt_win
+            mgr_opt_wins[a_id] += a_opt_win
+
+            if ha < aa and ho > aa:
+                for b in mgr_blunders:
+                    if b["week"] == wk and b["team_id"] == h_id:
+                        b["cost_win"] = True
+            if aa < ha and ao > ha:
+                for b in mgr_blunders:
+                    if b["week"] == wk and b["team_id"] == a_id:
+                        b["cost_win"] = True
+
+    # Build Gameday Manager Leaderboard Summary
+    mgr_rows = []
+    for tid in team_ids:
+        act = mgr_actual_pts[tid]
+        opt = mgr_opt_pts[tid]
+        eff = (act / opt * 100.0) if opt > 0 else 100.0
+        bench_lost = round(opt - act, 2)
+        cost_wins = round(mgr_opt_wins[tid] - mgr_actual_wins[tid], 1)
+        mgr_rows.append({
+            "team_id": tid,
+            "team": teams[tid],
+            "efficiency": round(eff, 1),
+            "actual_pts": round(act, 2),
+            "opt_pts": round(opt, 2),
+            "bench_lost": bench_lost,
+            "bench_pg": round(bench_lost / max(1, current_week), 1),
+            "opt_weeks": mgr_optimal_weeks[tid],
+            "cost_wins": cost_wins
+        })
+
+    mgr_df = pd.DataFrame(mgr_rows).sort_values(["efficiency", "bench_lost"], ascending=[False, True]).reset_index(drop=True)
+    mgr_bar_labels = [f"{r['team']} ({r['efficiency']:.1f}%)" for _, r in mgr_df.iterrows()]
+    mgr_bar_values = [float(r["efficiency"]) for _, r in mgr_df.iterrows()]
+    mgr_bar_colors = ["#16a34a" if v >= 92 else ("#2563eb" if v >= 88 else "#d97706") for v in mgr_bar_values]
+
+    mgr_table_html = ""
+    for idx, r in mgr_df.iterrows():
+        cw_str = f'<span style="background:#fee2e2;color:#b91c1c;padding:2px 7px;border-radius:6px;font-weight:700;">-{r["cost_wins"]:.1f} W</span>' if r["cost_wins"] > 0 else '<span style="color:#15803d;font-weight:600;">0 W</span>'
+        mgr_table_html += f"""
+        <tr>
+            <td style="font-weight:700;">{idx + 1}</td>
+            <td style="font-weight:700;color:#0f172a;text-align:left;">{r['team']}</td>
+            <td style="font-weight:800;color:#15803d;font-size:14px;">{r['efficiency']:.1f}%</td>
+            <td>{r['actual_pts']:.2f}</td>
+            <td>{r['opt_pts']:.2f}</td>
+            <td style="font-weight:700;color:#b91c1c;">-{r['bench_lost']:.2f}</td>
+            <td>-{r['bench_pg']:.1f} / wk</td>
+            <td style="font-weight:600;">{r['opt_weeks']} / {current_week}</td>
+            <td>{cw_str}</td>
+        </tr>
+        """
+
+    mgr_blunders.sort(key=lambda x: (-int(x["cost_win"]), -x["net_loss"]))
+    blunder_rows_html = ""
+    for b in mgr_blunders[:25]:
+        win_badge = '<span style="background:#fee2e2;color:#b91c1c;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700;">COST THE WIN</span>' if b["cost_win"] else '<span style="background:#f1f5f9;color:#475569;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;">Bench Points</span>'
+        blunder_rows_html += f"""
+        <tr>
+            <td style="font-weight:700;color:#475569;">Wk {b['week']}</td>
+            <td style="font-weight:700;color:#0f172a;text-align:left;">{b['team_name']}</td>
+            <td style="text-align:left;"><strong>{b['benched_name']}</strong> <span style="color:#15803d;font-weight:700;">({b['benched_pts']:.1f} pts)</span></td>
+            <td style="text-align:left;">{b['started_name']} <span style="color:#64748b;">({b['started_pts']:.1f} pts)</span></td>
+            <td style="font-weight:700;color:#b91c1c;">-{b['net_loss']:.1f} pts</td>
+            <td>{win_badge}</td>
+        </tr>
+        """
+
+    # --- FETCH TRANSACTIONS FOR TRADES & WAIVER WIRE TABS ---
     headers = {"X-Fantasy-Filter": json.dumps({"players": {"limit": 1500, "sortPercOwned": {"sortAsc": False, "sortPriority": 1}}})}
     card_resp = requests.get(f"{BASE_URL}?view=kona_playercard", headers=headers, cookies=active_cookies)
     card_resp.raise_for_status()
@@ -561,7 +744,7 @@ def build_master_site():
             "impact": abs(diff), "winner_id": t1 if diff > 0 else (t2 if diff < 0 else None)
         })
 
-    # Clean circular-layout Vis.js nodes & aggregated pair edges for Tab 3
+    # Clean circular-layout Vis.js nodes & aggregated pair edges
     radius = 235
     ordered_web_ids = sorted(team_ids, key=lambda tid: team_trade_count[tid], reverse=True)
     ring_order = []
@@ -666,7 +849,7 @@ def build_master_site():
         for tid in sorted_tx_teams
     )
 
-    # --- 4. RENDER COMBINED HTML WITH FOUR TOP TABS ---
+    # --- 4. RENDER COMBINED HTML WITH FIVE TOP TABS ---
     def fmt_rec(w, l):
         return f"{int(w)}-{int(l)}" if w % 1 == 0 else f"{w:.1f}-{l:.1f}"
 
@@ -708,7 +891,6 @@ def build_master_site():
         </tr>
         """
 
-    # Build Sleeper League Median Table Rows & Weekly Matrix
     sleeper_rows_html = ""
     for idx, r in sleeper_agg.iterrows():
         slp_rank = idx + 1
@@ -858,19 +1040,19 @@ def build_master_site():
   <style>
     body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f1f5f9; color: #1e293b; margin: 0; padding: 0; }}
     .navbar {{ background: #0f172a; color: #fff; padding: 14px 20px; position: sticky; top: 0; z-index: 100; box-shadow: 0 2px 10px rgba(0,0,0,0.15); }}
-    .nav-inner {{ max-width: 1220px; margin: 0 auto; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; }}
+    .nav-inner {{ max-width: 1240px; margin: 0 auto; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; }}
     .brand {{ font-size: 17px; font-weight: 800; letter-spacing: -0.01em; }}
     .nav-tabs {{ display: flex; gap: 8px; flex-wrap: wrap; }}
-    .main-tab {{ padding: 8px 16px; border-radius: 8px; border: 1px solid #334155; background: #1e293b; color: #cbd5e1; font-size: 13px; font-weight: 700; cursor: pointer; transition: all 0.15s; }}
+    .main-tab {{ padding: 8px 14px; border-radius: 8px; border: 1px solid #334155; background: #1e293b; color: #cbd5e1; font-size: 12.5px; font-weight: 700; cursor: pointer; transition: all 0.15s; }}
     .main-tab:hover {{ background: #334155; color: #fff; }}
     .main-tab.active {{ background: #2563eb; color: #ffffff; border-color: #2563eb; }}
     .page-wrap {{ padding: 18px 16px; }}
-    .card {{ max-width: 1220px; margin: 0 auto 20px auto; background: #fff; border-radius: 12px; box-shadow: 0 4px 16px rgba(0,0,0,0.06); padding: 20px; overflow-x: auto; }}
+    .card {{ max-width: 1240px; margin: 0 auto 20px auto; background: #fff; border-radius: 12px; box-shadow: 0 4px 16px rgba(0,0,0,0.06); padding: 20px; overflow-x: auto; }}
     h1, h2 {{ margin: 0 0 6px 0; color: #0f172a; }}
     h1 {{ font-size: 20px; }}
     h2 {{ font-size: 17px; }}
     .sub {{ color: #64748b; font-size: 12px; margin-bottom: 16px; }}
-    table {{ width: 100%; border-collapse: collapse; font-size: 13px; text-align: center; min-width: 920px; }}
+    table {{ width: 100%; border-collapse: collapse; font-size: 13px; text-align: center; min-width: 900px; }}
     th {{ background: #0f172a; color: #fff; padding: 10px 7px; font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; }}
     th:nth-child(2) {{ text-align: left; }}
     td {{ padding: 10px 7px; border-bottom: 1px solid #e2e8f0; }}
@@ -892,6 +1074,7 @@ def build_master_site():
       <div class="nav-tabs">
         <button class="main-tab active" onclick="switchPage('luckPage', this)">Luck &amp; Playoff Odds</button>
         <button class="main-tab" onclick="switchPage('sleeperPage', this)">Sleeper League Median</button>
+        <button class="main-tab" onclick="switchPage('mgrPage', this)">Gameday Manager</button>
         <button class="main-tab" onclick="switchPage('txPage', this)">Trades &amp; Waiver Wire</button>
         <button class="main-tab" onclick="switchPage('webPage', this)">Trade Web &amp; Hot Potatoes</button>
       </div>
@@ -980,7 +1163,50 @@ def build_master_site():
       </div>
     </div>
 
-    <!-- TAB 3: TRADES & WAIVER WIRE -->
+    <!-- TAB 3: GAMEDAY MANAGER (START/SIT EFFICIENCY) -->
+    <div id="mgrPage" style="display:none;">
+      <div class="card">
+        <h1>Gameday Manager Leaderboard — Start/Sit Efficiency (Weeks 1–{current_week})</h1>
+        <div class="sub">Compares actual points scored by each manager's starting lineup against their mathematically optimal lineup using exact league slot rules</div>
+        <div style="height: 290px; width: 100%; margin-bottom: 18px;"><canvas id="mgrEffChart"></canvas></div>
+        <table>
+          <thead>
+            <tr>
+              <th>Rank</th>
+              <th>Team</th>
+              <th>Lineup Efficiency</th>
+              <th>Actual Starter Pts</th>
+              <th>Optimal Lineup Pts</th>
+              <th>Left on Bench</th>
+              <th>Bench Loss / Wk</th>
+              <th>Perfect Weeks</th>
+              <th>Wins Lost to Bench</th>
+            </tr>
+          </thead>
+          <tbody>{mgr_table_html}</tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <h2>Biggest Start/Sit Blunders of the Season</h2>
+        <div class="sub">Top single-week benching mistakes sorted by matchup-flipping losses and total points left on the bench</div>
+        <table style="min-width: 760px;">
+          <thead>
+            <tr>
+              <th>Week</th>
+              <th>Manager</th>
+              <th style="text-align:left;">Left on Bench</th>
+              <th style="text-align:left;">Started Instead</th>
+              <th>Total Week Loss</th>
+              <th>Impact</th>
+            </tr>
+          </thead>
+          <tbody>{blunder_rows_html or '<tr><td colspan="6" style="color:#64748b;">No major start/sit blunders recorded yet.</td></tr>'}</tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- TAB 4: TRADES & WAIVER WIRE -->
     <div id="txPage" style="display:none;">
       <div class="card">
         <h1>Combined Trade &amp; Waiver Wire Value ({len(graded_trades)} Trades, {len(evaluated_pickups)} Pickups)</h1>
@@ -1007,7 +1233,7 @@ def build_master_site():
       </div>
     </div>
 
-    <!-- TAB 4: TRADE WEB & MOST TRADED PLAYERS -->
+    <!-- TAB 5: TRADE WEB & MOST TRADED PLAYERS -->
     <div id="webPage" style="display:none;">
       <div class="card">
         <h1>Manager Trade Partner Web ({len(graded_trades)} Trades)</h1>
@@ -1035,7 +1261,7 @@ def build_master_site():
   <script>
     let webInitialized = false;
     function switchPage(pageId, btn) {{
-      ['luckPage', 'sleeperPage', 'txPage', 'webPage'].forEach(id => {{
+      ['luckPage', 'sleeperPage', 'mgrPage', 'txPage', 'webPage'].forEach(id => {{
         document.getElementById(id).style.display = (id === pageId) ? 'block' : 'none';
       }});
       document.querySelectorAll('.main-tab').forEach(b => b.classList.remove('active'));
@@ -1089,6 +1315,40 @@ def build_master_site():
 
     buildLineChart('playoffChart', {json.dumps(playoff_datasets)}, 'Playoff Probability (%)');
     buildLineChart('lastPlaceChart', {json.dumps(last_place_datasets)}, 'Last-Place Probability (%)');
+
+    new Chart(document.getElementById('mgrEffChart').getContext('2d'), {{
+      type: 'bar',
+      data: {{
+        labels: {json.dumps(mgr_bar_labels)},
+        datasets: [{{
+          label: 'Lineup Efficiency (%)',
+          data: {json.dumps(mgr_bar_values)},
+          backgroundColor: {json.dumps(mgr_bar_colors)},
+          borderRadius: 6
+        }}]
+      }},
+      options: {{
+        indexAxis: 'y',
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: {{
+          legend: {{ display: false }},
+          tooltip: {{
+            callbacks: {{
+              label: (ctx) => ctx.parsed.x.toFixed(1) + '% of optimal lineup points captured'
+            }}
+          }}
+        }},
+        scales: {{
+          x: {{
+            min: 70,
+            max: 100,
+            title: {{ display: true, text: 'Start/Sit Lineup Efficiency (%)' }},
+            ticks: {{ callback: (v) => v + '%' }}
+          }}
+        }}
+      }}
+    }});
 
     new Chart(document.getElementById('combinedTxChart').getContext('2d'), {{
       type: 'bar',
