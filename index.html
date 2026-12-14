@@ -56,7 +56,7 @@
     <div id="luckPage">
       <div class="card">
         <h1>Live Luck &amp; Playoff Projections (Week 14)</h1>
-        <div class="sub">Last Synced: Dec 14, 2026 06:51 UTC &bull; Auto-refreshes every 5 min &bull; 10,000 Monte Carlo Sims (Top 4 Playoffs, PF Tiebreaker)</div>
+        <div class="sub">Last Synced: Dec 14, 2026 11:57 UTC &bull; Auto-refreshes every 5 min &bull; 10,000 Monte Carlo Sims (Top 4 Playoffs, PF Tiebreaker)</div>
         <table>
           <thead>
             <tr>
@@ -796,7 +796,7 @@
     <!-- TAB 4: TRADES & WAIVER WIRE -->
     <div id="txPage" style="display:none;">
       <div class="card">
-        <h1>Combined Trade &amp; Waiver Wire Value (36 Trades, 361 Pickups)</h1>
+        <h1>Combined Trade &amp; Waiver Wire Value (36 Trades, 362 Pickups)</h1>
         <div class="sub">Net Trade Starter Points + Waiver/FA Starter Points scored <strong>only while started</strong> before being dropped or re-traded (Weeks 1–14)</div>
         <div style="height: 330px; width: 100%;"><canvas id="combinedTxChart"></canvas></div>
       </div>
@@ -804,9 +804,9 @@
       <div class="card">
         <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:16px;">
           <div class="sub-tab-bar">
-            <button class="sub-tab active" onclick="setKind('ALL', this)">All Moves (397)</button>
+            <button class="sub-tab active" onclick="setKind('ALL', this)">All Moves (398)</button>
             <button class="sub-tab" onclick="setKind('TRADE', this)">Trades Only (36)</button>
-            <button class="sub-tab" onclick="setKind('PICKUP', this)">Waivers &amp; FA Only (361)</button>
+            <button class="sub-tab" onclick="setKind('PICKUP', this)">Waivers &amp; FA Only (362)</button>
           </div>
           <div style="display:flex;gap:10px;flex-wrap:wrap;">
             <select id="teamFilter" onchange="applyFilters()"><option value="ALL">All Managers (Show Entire League)</option><option value="8">Nathan's Nifty Team (+701.9 total pts)</option><option value="7">Walkin' On Sunshine (+578.1 total pts)</option><option value="3">I Love Loveland (+414.2 total pts)</option><option value="6">Drake Maye Believers (+398.5 total pts)</option><option value="1">MVPete (+330.2 total pts)</option><option value="2">Repeat Offender (+259.9 total pts)</option><option value="5">Lucia (+124.8 total pts)</option><option value="4">Believe Dat (+91.9 total pts)</option></select>
@@ -817,6 +817,20 @@
           </div>
         </div>
         <div id="feedContainer">
+            <div class="tx-card" data-kind="PICKUP" data-t1="1" data-t2="" data-impact="0.0" data-ts="1797237948574">
+              <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+                <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                  <span style="background:#eff6ff;color:#1d4ed8;padding:2px 8px;border-radius:6px;font-size:11px;font-weight:700;text-transform:uppercase;">Waiver</span>
+                  <span style="font-size:12px;font-weight:700;color:#475569;">WEEK 14 (Dec 14)</span>
+                  <span style="font-size:14px;color:#0f172a;"><strong>MVPete</strong> added <strong>Brandon Aubrey</strong></span>
+                  <span style="font-size:12px;color:#64748b;">(0 starts)</span>
+                </div>
+                <div style="font-size:15px;font-weight:700;color:#64748b;">
+                  +0.0 starter pts
+                </div>
+              </div>
+            </div>
+            
             <div class="tx-card" data-kind="PICKUP" data-t1="6" data-t2="" data-impact="29.3" data-ts="1797178089404">
               <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
                 <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
@@ -851,7 +865,7 @@
                   <span style="background:#f1f5f9;color:#475569;padding:2px 8px;border-radius:6px;font-size:11px;font-weight:700;text-transform:uppercase;">Free Agent</span>
                   <span style="font-size:12px;font-weight:700;color:#475569;">WEEK 14 (Dec 12)</span>
                   <span style="font-size:14px;color:#0f172a;"><strong>MVPete</strong> added <strong>DK Metcalf</strong></span>
-                  <span style="font-size:12px;color:#64748b;">(0 starts)</span>
+                  <span style="font-size:12px;color:#64748b;">(0 starts, dropped Wk 14)</span>
                 </div>
                 <div style="font-size:15px;font-weight:700;color:#64748b;">
                   +0.0 starter pts
@@ -7314,7 +7328,7 @@
     new Chart(document.getElementById('combinedTxChart').getContext('2d'), {
       type: 'bar',
       data: {
-        labels: ["Nathan's Nifty Team (5T / 27W)", "Walkin' On Sunshine (11T / 48W)", "I Love Loveland (14T / 48W)", "Drake Maye Believers (5T / 25W)", "MVPete (8T / 30W)", "Repeat Offender (4T / 22W)", "Lucia (20T / 125W)", "Believe Dat (5T / 36W)"],
+        labels: ["Nathan's Nifty Team (5T / 27W)", "Walkin' On Sunshine (11T / 48W)", "I Love Loveland (14T / 48W)", "Drake Maye Believers (5T / 25W)", "MVPete (8T / 31W)", "Repeat Offender (4T / 22W)", "Lucia (20T / 125W)", "Believe Dat (5T / 36W)"],
         datasets: [
           { label: 'Net Trade Starter Points', data: [122.2, 228.6, 93.5, 157.7, 89.1, -26.2, -347.1, -317.8], backgroundColor: '#16a34a', borderRadius: 4 },
           { label: 'Waiver / FA Starter Points', data: [579.7, 349.5, 320.7, 240.8, 241.1, 286.1, 471.9, 409.7], backgroundColor: '#2563eb', borderRadius: 4 }
